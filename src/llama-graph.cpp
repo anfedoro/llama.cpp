@@ -721,7 +721,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        reps[s] = n_rep*n_upd;
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -3014,6 +3014,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, cache_layer, selected_experts);
+    if (moe_after_lookup) {
+        // synchronous graph construction between the lookup (and its fills) and the expert matmuls, never a backend callback
+        const std::function<void()> after_lookup = std::move(moe_after_lookup);
+        moe_after_lookup = nullptr;
+        after_lookup();
+    }
     if (cache.slots != nullptr && cache.cpu_ids == nullptr) {
         // biases are read from their device copies, so the layer does not go back to the host
         for (ggml_tensor ** t : { &up_exps_b, &gate_exps_b, &down_exps_b, &gate_up_exps_b }) {
@@ -4780,6 +4786,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_upd  = std::max<int64_t>(1, hparams.ssm_householder_count);
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);

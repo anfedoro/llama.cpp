@@ -352,6 +352,7 @@ public:
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
+    int64_t       n_upd    = 1;       // gdn updates per token
     ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
@@ -1232,6 +1233,9 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    // optional, called once by the next build_moe_ffn right after the MoE cache lookup is built, then cleared:
+    // lets a model build independent work (e.g. the token mixer) between the cache fills and their first consumer
+    mutable std::function<void()> moe_after_lookup;
 
     const llama_hadamard * hdmd;
 
