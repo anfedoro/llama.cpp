@@ -249,6 +249,7 @@ struct common_params_sampling {
     float   xtc_threshold      = 0.10f;  // > 0.5 disables XTC
     float   typ_p              = 1.00f;  // typical_p, 1.0 = disabled
     float   temp               = 0.80f;  // <= 0.0 to sample greedily, 0.0 to not output probabilities
+    float   reasoning_temp     = -1.0f;  // inherit the regular temperature when unset
     float   dynatemp_range     = 0.00f;  // 0.0 = disabled
     float   dynatemp_exponent  = 1.00f;  // controls how entropy maps to temperature in dynamic temperature sampler
     int32_t penalty_last_n     = 64;     // last n tokens to penalize (0 = disable penalty)

@@ -62,9 +62,20 @@ struct server_prompt_data {
     }
 };
 
+struct server_slot_file;
+struct server_slot_view {
+    const uint8_t * main = nullptr;
+    const uint8_t * draft = nullptr;
+    size_t main_size = 0, draft_size = 0;
+    std::shared_ptr<void> mapping;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    std::shared_ptr<server_slot_file> file;
+    bool view(server_slot_view & result) const;
 
     size_t size() const {
         size_t res = data.size();
@@ -78,10 +89,12 @@ struct server_prompt_cache_state {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-    }
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens);
+
+    std::string disk_dir;
+    size_t disk_limit = 0;
+    std::weak_ptr<server_slot_file> writer;
+    void evict_oldest();
 
     std::list<server_prompt_cache_state> states;
 

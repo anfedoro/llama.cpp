@@ -682,13 +682,16 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, int fixed_units = 0>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, float * dst,
-        const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+        const int units_arg, const int nrows_x, const int cols_arg, const int64_t stride_arg, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs) {
+    const int nunits = fixed_units ? fixed_units : units_arg;
+    const int ncols_dst = fixed_units ? 16 : cols_arg;
+    const int64_t stride_row_x = fixed_units ? fixed_units*sizeof(block_q4_K) : stride_arg;
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -751,7 +754,7 @@ static __global__ void mul_mat_q_few(
             const int i  = c / nchunks;
             const int ic = c % nchunks;
             if (ncopies % warp_size == 0 || c < ncopies) {
-                const int row = min(row0 + i, nrows_x - 1);
+                const int row = fixed_units ? row0 + i : min(row0 + i, nrows_x - 1);
                 const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
                 if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
@@ -759,7 +762,7 @@ static __global__ void mul_mat_q_few(
                         cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
                     }
                 } else {
-                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
+                    cp_async_cg_16<fixed_units ? 128 : 0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
                 }
             }
         }
@@ -912,7 +915,7 @@ static __global__ void mul_mat_q_few(
             for (int l = 0; l < 4; ++l) {
                 const int i = row0 + MMQ_FEW_NROWS*m + tile<16, 8, int>::get_i(l);
                 const int j = c*MMQ_FEW_NCOLS + tile<16, 8, int>::get_j(l);
-                if (i < nrows_x && j < ncols) {
+                if (fixed_units || (i < nrows_x && j < ncols)) {
                     if constexpr (has_ids) {
                         const int e = pair[2 + j]; // token*n_expert_used + slot
                         dst[int64_t(e / ncols_dst)*stride_channel_dst + int64_t(e % ncols_dst)*stride_col_dst + i] = sum[m][c][l];
@@ -1290,7 +1293,7 @@ static bool mmq_few_is_constant(const ggml_tensor * src0) {
 }
 
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
-template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false>
+template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, int fixed_units = 0>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1300,7 +1303,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, fixed_units>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0);
 
@@ -1308,7 +1311,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, fixed_units>, params,
         (const char *) src0->data, src1_q, y_scale, x_scale, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1331,6 +1334,16 @@ static void launch_mul_mat_q_few_tall(const ggml_tensor * src0, const ggml_tenso
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream) {
     if constexpr (mmq_few_tall_supported(type) && !fp4) {
         if (mmq_few_nmt(type, 2, src0->ne[1], fp4) == 2) {
+            if constexpr (type == GGML_TYPE_Q4_K) {
+                // Ada, complete 32 x 16 tiles: fold the K loop bounds and stride
+                // for the 6656-wide projection. Keep the four-warp reduction order.
+                if (src0->ne[0] == 26*QK_K && src0->ne[1] == 9984 && src1->ne[1] == 16 &&
+                        ggml_is_contiguous(src0) &&
+                        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_ADA_LOVELACE) {
+                    launch_mul_mat_q_few<type, 2, 2, false, false, 26>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+                    return;
+                }
+            }
             launch_mul_mat_q_few<type, 2, 2, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             return;
         }

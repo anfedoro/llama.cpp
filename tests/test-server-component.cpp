@@ -12,6 +12,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <fstream>
 #include <regex>
 #include <string>
@@ -1073,6 +1077,67 @@ static void test_cgroup_headroom(testing & t) {
     fs::remove_all(root, ec);
 }
 
+#if defined(__linux__)
+static void test_slot_disk(testing & t) {
+    // Requires a Linux filesystem supporting O_TMPFILE (e.g. ext4).
+    server_prompt_cache cache(1, 8192);
+    cache.disk_dir = std::filesystem::temp_directory_path().string();
+    const int fd = open(cache.disk_dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        t.skip("temporary filesystem lacks O_TMPFILE");
+        return;
+    }
+    close(fd);
+    cache.disk_limit = 1024*1024;
+    auto add = [&](int id) {
+        server_prompt prompt;
+        prompt.tokens = server_tokens(llama_tokens{ id, 42, 3 }, false);
+        auto cp = std::make_shared<common_prompt_checkpoint>();
+        cp->n_tokens = 13;
+        cp->pos_min = 2;
+        cp->pos_max = 14;
+        cp->id_task = 100+id;
+        cp->data_tgt.assign(37, 51);
+        cp->data_dft.assign(43, 52);
+        cp->data_spec.assign(89, 53);
+        prompt.checkpoints.push_back(cp);
+        auto * e = cache.alloc(prompt, 512*1024, 1024);
+        GGML_ASSERT(e);
+        std::fill(e->data.main.begin(), e->data.main.end(), uint8_t(id));
+        std::fill(e->data.drft.begin(), e->data.drft.end(), uint8_t(id+1));
+    };
+    add(7);
+    add(8);
+    t.assert_true("one cold one hot", cache.states.size() == 2 && cache.states.front().file && !cache.states.back().file);
+    if (cache.states.size() != 2) { return; }
+    server_prompt empty;
+    t.assert_true("cold prefix visible", cache.has_better(empty, server_tokens(llama_tokens{7,42,3,6}, false), {}));
+    server_slot_view view;
+    t.assert_true("mmap", cache.states.front().view(view) && bool(view.mapping));
+    if (!view.mapping) { return; }
+    add(9);
+    t.assert_true("disk limit", cache.states.size() == 2 && cache.states.front().file);
+    t.assert_true("mapping survives eviction", view.main_size == 512*1024 && view.draft_size == 1024 &&
+        std::all_of(view.main, view.main+view.main_size, [](uint8_t v){ return v == 7; }) &&
+        std::all_of(view.draft, view.draft+view.draft_size, [](uint8_t v){ return v == 8; }));
+    t.assert_true("restored checkpoint", view.checkpoints.size() == 1);
+    if (!view.checkpoints.empty()) {
+        auto cp = view.checkpoints.front();
+        t.assert_true("metadata", cp->id_task == 107 && cp->n_tokens == 13 && cp->pos_min == 2 && cp->pos_max == 14);
+        t.assert_true("checkpoint payloads", cp->data_tgt == common_state_data(37,51) &&
+                cp->data_dft == common_state_data(43,52) && cp->data_spec == std::vector<uint8_t>(89,53));
+    }
+    cache.disk_dir = "/dev/null";
+    add(10);
+    t.assert_true("invalid directory falls back to eviction", !cache.states.back().file && cache.n_tokens() == 3);
+    cache.states.clear();
+    cache.disk_limit = 0;
+    add(11);
+    add(12);
+    t.assert_true("disabled", cache.states.size() == 1 && !cache.states.front().file);
+}
+#endif
+
 static void test_cache_ram_auto_reload(testing & t) {
     // a reload where auto now resolves to 0: the old cache goes and idle slots are no longer saved
     std::unique_ptr<server_prompt_cache> cache = std::make_unique<server_prompt_cache>(8192, 4096);
@@ -1291,6 +1356,9 @@ int main(int argc, char ** argv) {
     t.test("glob_match",      test_glob_match);
     t.test("cache_ram_auto",  test_cache_ram_auto);
     t.test("cgroup_headroom", test_cgroup_headroom);
+#if defined(__linux__)
+    t.test("slot_disk", test_slot_disk);
+#endif
     t.test("cache_ram_auto_reload", test_cache_ram_auto_reload);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
     t.test("stop_strings",    test_stop_strings);

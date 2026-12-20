@@ -144,6 +144,16 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
+    // Pinned staging buffers already support stream-ordered DMA. Never try
+    // to register their pages a second time or unregister a caller's memory.
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, reinterpret_cast<const void *>(begin)) == cudaSuccess) {
+        if (attr.type == cudaMemoryTypeHost) {
+            return false;
+        }
+    } else {
+        (void) cudaGetLastError();
+    }
     // Register and map the CPU span for direct kernel access.
     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
     if (!mapping.host) {

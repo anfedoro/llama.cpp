@@ -2066,6 +2066,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling().set_env("LLAMA_ARG_TEMPERATURE"));
     add_opt(common_arg(
+        {"--reasoning-temp"}, "N",
+        "temperature inside a reasoning block (default: inherit temperature)",
+        [](common_params & params, const std::string & value) {
+            size_t end = 0;
+            const float temp = std::stof(value, &end);
+            if (end != value.size() || !std::isfinite(temp) || temp < 0.0f) {
+                throw std::invalid_argument("reasoning temperature must be finite and non-negative");
+            }
+            params.sampling.reasoning_temp = temp;
+        }
+    ).set_sampling());
+    add_opt(common_arg(
         {"--top-k"}, "N",
         string_format("top-k sampling (default: %d, 0 = disabled)", params.sampling.top_k),
         [](common_params & params, int value) {

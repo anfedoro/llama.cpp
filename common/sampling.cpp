@@ -294,6 +294,34 @@ struct common_sampler {
         std::vector<llama_token>                   window;
     } greedy;
 
+    // Only the temperature stage differs. All other stages share their RNG and history.
+    struct reasoning_temperature {
+        llama_sampler_ptr sampler;
+        std::vector<size_t> positions;
+    };
+    std::shared_ptr<const reasoning_temperature> reasoning_temp;
+
+    void apply_chain() {
+        if (reasoning_temp) {
+            const auto state = common_reasoning_budget_get_state(rbudget);
+            if (state != REASONING_BUDGET_IDLE && state != REASONING_BUDGET_DONE) {
+                auto pos = reasoning_temp->positions.begin();
+                for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+                    llama_sampler * stage = llama_sampler_chain_get(chain, i);
+                    if (pos != reasoning_temp->positions.end() && *pos == (size_t) i) {
+                        stage = reasoning_temp->sampler.get();
+                        ++pos;
+                    }
+                    if (stage->iface->apply) {
+                        llama_sampler_apply(stage, &cur_p);
+                    }
+                }
+                return;
+            }
+        }
+        llama_sampler_apply(chain, &cur_p);
+    }
+
     void reset() {
         prev.clear();
 
@@ -844,7 +872,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.reasoning_temp >= 0.0f)) {
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
@@ -873,6 +901,19 @@ struct common_sampler * common_sampler_init(
         }
         merged_bias = std::move(merged);
     }
+
+    std::shared_ptr<common_sampler::reasoning_temperature> reasoning_temp;
+    if (rbudget && params.reasoning_temp >= 0.0f && params.reasoning_temp != params.temp) {
+        reasoning_temp = std::make_shared<common_sampler::reasoning_temperature>();
+        reasoning_temp->sampler.reset(llama_sampler_init_temp_ext(params.reasoning_temp,
+            params.mirostat == 0 ? params.dynatemp_range : 0.0f, params.dynatemp_exponent));
+    }
+    auto add_temperature = [&](llama_sampler * stage) {
+        if (reasoning_temp) {
+            reasoning_temp->positions.push_back(samplers.size());
+        }
+        samplers.push_back(stage);
+    };
 
     if (params.mirostat == 0) {
 
@@ -909,7 +950,7 @@ struct common_sampler * common_sampler_init(
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    add_temperature(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
                     samplers.push_back(llama_sampler_init_infill(vocab));
@@ -934,15 +975,15 @@ struct common_sampler * common_sampler_init(
         } else {
             // Keep distribution sampling when callers request probabilities.
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
-                ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+                ((!reasoning_temp && params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
         }
     } else if (params.mirostat == 1) {
-        samplers.push_back(llama_sampler_init_temp(params.temp));
+        add_temperature(llama_sampler_init_temp(params.temp));
         samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
     } else if (params.mirostat == 2) {
-        samplers.push_back(llama_sampler_init_temp(params.temp));
+        add_temperature(llama_sampler_init_temp(params.temp));
         samplers.push_back(llama_sampler_init_mirostat_v2(params.seed, params.mirostat_tau, params.mirostat_eta));
     } else {
         GGML_ASSERT(false && "unknown mirostat version");
@@ -975,6 +1016,7 @@ struct common_sampler * common_sampler_init(
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
         /* .greedy  = */ {},
+        /* .reasoning_temp = */ std::move(reasoning_temp),
     };
 
     result->greedy.on = common_sampler_can_argmax(params, grmr, rbudget, result->greedy.penalties);
@@ -1086,6 +1128,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
         /* .greedy  = */ gsmpl->greedy,
+        /* .reasoning_temp = */ gsmpl->reasoning_temp,
     };
     result->gpu_argmax_eligible = gsmpl->gpu_argmax_eligible;
     result->gpu_argmax_on       = gsmpl->gpu_argmax_on;
@@ -1112,6 +1155,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
     dst->greedy     = src->greedy;
+    dst->reasoning_temp = src->reasoning_temp;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -1383,7 +1427,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // token-only draw straight from the logits row for a plain temp 1 dist chain (opt-in, see sampling.h)
     const int raw_mode = common_sampler_ids_only_depth > 0 && !grammar_first ? common_sampler_raw_mode(gsmpl->grmr != nullptr) : 0;
-    if (raw_mode) {
+    if (raw_mode && !gsmpl->reasoning_temp) {
         const auto & p = gsmpl->params;
         if (!p.backend_sampling && !p.n_probs && !p.mirostat &&
                 p.temp == 1.0f && p.top_k <= 0 && p.top_p == 1.0f && p.min_p == 0.0f &&
@@ -1421,7 +1465,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     auto & grmr  = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;
-    auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     // the argmax ran on the backend and returned only the token
@@ -1455,8 +1498,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         return common_sampler_sample_argmax(gsmpl, logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
     }
 
+    auto & chain = gsmpl->chain;
     common_grammar_tiles tiles;
-    const bool ranked = grmr && !grammar_first && common_grammar_tiles::enabled() &&
+    const bool ranked = !gsmpl->reasoning_temp && grmr && !grammar_first && common_grammar_tiles::enabled() &&
         grammar_should_apply(gsmpl) && std::strcmp(llama_sampler_name(grmr), "grammar") == 0 &&
         (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
         tiles.eligible(gsmpl->params, chain) &&
@@ -1496,7 +1540,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    gsmpl->apply_chain();
 
     id = cur_p.data[cur_p.selected].id;
 
@@ -1529,7 +1573,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr,  &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    gsmpl->apply_chain();
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 

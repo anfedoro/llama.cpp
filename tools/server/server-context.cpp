@@ -1699,6 +1699,7 @@ private:
 
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
+    bool compact_swa_checkpoints = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -2085,6 +2086,11 @@ private:
 
         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
+
+        char arch[64] = {};
+        compact_swa_checkpoints = n_swa_reuse > 0 &&
+                llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+                std::string(arch) == "muse-glimmer";
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
@@ -6962,6 +6968,21 @@ private:
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    // Keep the decode boundaries: folding the last four tokens into the
+                    // previous batch can change the quantized kernels and greedy output.
+                    // On a cold SWA prompt retain the checkpoint at the last user boundary
+                    // or one ubatch before the tail, instead of copying both caches twice.
+                    if (do_checkpoint && compact_swa_checkpoints && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                            !is_user_start && !slot.ckpt_restored && slot.stats.n_prompt_cached == 0 &&
+                            n_tokens_cur == 4 && slot.prompt.n_tokens() == n_input_tokens &&
+                            !slot.prompt.checkpoints.empty() && !input_tokens.find_next_media_chunk(0).first) {
+                        const auto & prev = *slot.prompt.checkpoints.back();
+                        const int64_t gap = n_tokens_start - prev.n_tokens;
+                        if (prev.id_task == slot.task->id && gap > 0 && gap <= std::min(n_ubatch, ckpt_tail_fuse)) {
+                            do_checkpoint = false;
+                        }
+                    }
+
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

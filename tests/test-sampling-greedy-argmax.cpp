@@ -141,6 +141,91 @@ int main(int argc, char ** argv) {
 
     {
         common_params_sampling sp;
+        sp.temp = 0.6f;
+        sp.reasoning_temp = 0.9f;
+        const llama_token start = 91;
+        sp.reasoning_budget_start = {start};
+        sp.reasoning_budget_end = {{B, B}, {B, A}};
+        sp.top_k = 2;
+        sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        common_sampler_ptr sampler(common_sampler_init(g_model, sp));
+        float * lg = decode_row();
+        fill(lg, {{A, 1.0f}, {B, 0.0f}});
+
+        // A unit logit gap yields log odds of 1 / temperature.
+        auto odds_match = [&](common_sampler * s, float temp) {
+            const auto * candidates = common_sampler_get_candidates(s, true);
+            return candidates->size == 2 && candidates->data[0].id == A &&
+                   std::fabs(std::log(candidates->data[0].p / candidates->data[1].p) - 1.0f/temp) < 1e-5f;
+        };
+        auto has_temp = [&](common_sampler * s, float temp) {
+            common_sampler_sample(s, g_ctx, -1);
+            return odds_match(s, temp);
+        };
+        common_sampler_accept(sampler.get(), start, false);
+        check("prompt history does not activate reasoning temperature", has_temp(sampler.get(), sp.temp));
+        common_sampler_accept(sampler.get(), start, true);
+        check("accepted reasoning start selects override", has_temp(sampler.get(), sp.reasoning_temp));
+        common_sampler_accept(sampler.get(), B, true);
+        common_sampler_ptr clone(common_sampler_clone(sampler.get()));
+        check("partial end marker keeps reasoning temperature", has_temp(clone.get(), sp.reasoning_temp));
+        common_sampler_ptr probe(common_sampler_clone(clone.get()));
+        const auto next = common_sampler_sample(probe.get(), g_ctx, -1);
+        const auto accepted = common_sampler_sample_and_accept_n(clone.get(), g_ctx, {-1, -1}, {next}, false);
+        check("speculative verification accepts end marker and samples bonus", accepted.size() == 2 && accepted[0] == next);
+        check("bonus token in the same draft step uses answer temperature", odds_match(clone.get(), sp.temp));
+        check("other sampler still uses reasoning temperature", has_temp(sampler.get(), sp.reasoning_temp));
+        common_sampler_copy(clone.get(), sampler.get());
+        check("copied sampler uses restored phase", has_temp(sampler.get(), sp.temp));
+    }
+
+    {
+        common_params_sampling sp;
+        sp.temp = 1.0f;
+        sp.reasoning_temp = 0.5f;
+        sp.reasoning_budget_start = {91};
+        sp.reasoning_budget_end = {{92}};
+        sp.top_k = 0;
+        sp.top_p = 1.0f;
+        sp.min_p = 0.0f;
+        sp.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+        common_sampler_ptr sampler(common_sampler_init(g_model, sp));
+        float * lg = decode_row();
+        fill(lg, {{A, 1.0f}, {B, 0.0f}});
+        common_sampler_accept(sampler.get(), 91, true);
+        common_sampler_ids_only_scope scope;
+        common_sampler_sample(sampler.get(), g_ctx, -1);
+        const auto * candidates = common_sampler_get_candidates(sampler.get(), true);
+        check("token-only draw preserves reasoning temperature", candidates->size >= 2 &&
+            std::fabs(std::log(candidates->data[0].p / candidates->data[1].p) - 2.0f) < 1e-5f);
+    }
+
+    {
+        common_params_sampling sp;
+        sp.temp = 0.0f;
+        sp.reasoning_temp = 0.9f;
+        sp.reasoning_budget_start = {91};
+        sp.reasoning_budget_end = {{92}};
+        sp.top_k = 2;
+        sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        common_sampler_ptr sampler(common_sampler_init(g_model, sp));
+        check("reasoning override disables automatic GPU argmax", !common_sampler_gpu_argmax_eligible(sampler.get()));
+        float * lg = decode_row();
+        fill(lg, {{A, 1.0f}, {B, 0.0f}});
+        common_sampler_accept(sampler.get(), 91, true);
+        common_sampler_sample(sampler.get(), g_ctx, -1);
+        const auto * candidates = common_sampler_get_candidates(sampler.get(), true);
+        check("zero answer temperature preserves stochastic reasoning", candidates->size == 2 &&
+            std::fabs(std::log(candidates->data[0].p / candidates->data[1].p) - 1.0f/sp.reasoning_temp) < 1e-5f);
+        common_sampler_accept(sampler.get(), 92, true);
+        check("end marker restores zero answer temperature", common_sampler_sample(sampler.get(), g_ctx, -1) == A &&
+            common_sampler_get_candidates(sampler.get(), true)->data[0].p == 1.0f);
+        common_sampler_reset(sampler.get());
+        check("reset restores answer phase", common_sampler_sample(sampler.get(), g_ctx, -1) == A);
+    }
+
+    {
+        common_params_sampling sp;
         sp.temp = 0.0f;
         common_sampler * s = common_sampler_init(g_model, sp);
         float * lg = decode_row();

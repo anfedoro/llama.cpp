@@ -5,6 +5,227 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cstring>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstdlib>
+#include <future>
+#include <limits>
+#endif
+
+// Only live, process-private snapshots are eligible. No filenames, persisted
+// index, or user-supplied serialized KV data are involved.
+struct server_slot_file {
+#if defined(__linux__)
+    struct checkpoint {
+        int64_t n_tokens;
+        int id_task;
+        llama_pos pos_min, pos_max;
+        size_t tgt, dft, spec;
+    };
+
+    std::vector<checkpoint> checkpoints;
+    size_t main = 0, draft = 0, bytes = 0;
+    int fd = -1;
+    std::future<bool> pending;
+    bool ok = false;
+
+    bool wait() {
+        if (pending.valid()) {
+            ok = pending.get();
+        }
+        return ok;
+    }
+
+    ~server_slot_file() {
+        if (pending.valid()) {
+            pending.wait();
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+
+    bool save(server_prompt_cache_state & entry, const std::string & dir) {
+        bytes = entry.size();
+        main = entry.data.main.size();
+        draft = entry.data.drft.size();
+        for (const auto & c : entry.prompt.checkpoints) {
+            checkpoints.push_back({c->n_tokens, c->id_task, c->pos_min, c->pos_max,
+                                   c->data_tgt.size(), c->data_dft.size(), c->data_spec.size()});
+        }
+        fd = open(dir.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return false;
+        }
+        // The worker owns an immutable snapshot, never a slot or llama_context.
+        // Check all writes before mapping, including short writes and ENOSPC.
+        pending = std::async(std::launch::async,
+                [file = fd, total = bytes, snapshot = std::move(entry.data), saved = std::move(entry.prompt.checkpoints)]() mutable {
+            // Release large vectors when I/O completes even if nobody calls get().
+            auto data = std::move(snapshot);
+            auto list = std::move(saved);
+            size_t pos = 0;
+            auto append = [&](const auto & v) {
+                size_t off = 0;
+                while (off < v.size()) {
+                    const ssize_t n = pwrite(file, v.data()+off, v.size()-off, pos);
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (n <= 0) {
+                        return false;
+                    }
+                    off += n;
+                    pos += n;
+                }
+                return true;
+            };
+            if (!append(data.main) || !append(data.drft)) {
+                return false;
+            }
+            for (const auto & c : list) {
+                if (!append(c->data_tgt) || !append(c->data_dft) || !append(c->data_spec)) {
+                    return false;
+                }
+            }
+            if (pos != total || fdatasync(file) != 0) {
+                return false;
+            }
+            // Cold tier: give the kernel a chance to reclaim these pages.
+            (void) posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED);
+            return true;
+        });
+        return true;
+    }
+
+    bool read(server_slot_view & view) {
+        struct stat st = {};
+        if (!wait() || fstat(fd, &st) || st.st_size < 0 || size_t(st.st_size) != bytes) {
+            return false;
+        }
+        void * ptr = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (ptr == MAP_FAILED) {
+            return false;
+        }
+        view.mapping = std::shared_ptr<void>(ptr, [len = bytes](void * p) { munmap(p, len); });
+        madvise(ptr, bytes, MADV_SEQUENTIAL);
+        view.main = static_cast<const uint8_t *>(ptr);
+        view.main_size = main;
+        view.draft = view.main + main;
+        view.draft_size = draft;
+        const uint8_t * cursor = view.draft + draft;
+        for (const auto & c : checkpoints) {
+            auto out = std::make_shared<common_prompt_checkpoint>();
+            out->n_tokens = c.n_tokens;
+            out->id_task = c.id_task;
+            out->pos_min = c.pos_min;
+            out->pos_max = c.pos_max;
+            auto copy = [&](auto & v, size_t n) {
+                v.resize(n);
+                if (n) {
+                    memcpy(v.data(), cursor, n);
+                    cursor += n;
+                }
+            };
+            copy(out->data_tgt, c.tgt);
+            copy(out->data_dft, c.dft);
+            copy(out->data_spec, c.spec);
+            view.checkpoints.emplace_back(std::move(out));
+        }
+        return cursor == view.main + bytes;
+    }
+#endif
+};
+
+server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t tokens) :
+        limit_size(1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib)), limit_tokens(tokens) {
+#if defined(__linux__)
+    const char * dir = getenv("LLAMA_SLOT_CACHE_DIR");
+    const char * mib = getenv("LLAMA_SLOT_CACHE_MIB");
+    if (limit_size && dir && *dir == '/' && mib && *mib >= '1' && *mib <= '9') {
+        char * end = nullptr;
+        errno = 0;
+        const auto n = strtoull(mib, &end, 10);
+        if (!errno && !*end && n <= std::numeric_limits<size_t>::max()/(1024*1024)) {
+            disk_limit = n*1024*1024;
+            disk_dir = dir;
+            SRV_INF("inactive slot disk cache enabled, limit %llu MiB\n", n);
+        }
+    }
+#endif
+}
+
+bool server_prompt_cache_state::view(server_slot_view & result) const {
+#if defined(__linux__)
+    if (file) {
+        try {
+            return file->read(result);
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+#endif
+    result.main = data.main.data();
+    result.main_size = data.main.size();
+    result.draft = data.drft.data();
+    result.draft_size = data.drft.size();
+    return true;
+}
+
+void server_prompt_cache::evict_oldest() {
+    auto hot = std::find_if(states.begin(), states.end(), [](const auto & e) { return !e.file; });
+    if (hot == states.end()) {
+        return;
+    }
+#if defined(__linux__)
+    const size_t bytes = hot->size();
+    if (bytes && bytes <= disk_limit) {
+        // At most one additional in-flight snapshot. Bound the number of open
+        // files separately, even for very short prompts.
+        try {
+            if (auto running = writer.lock()) {
+                if (!running->wait()) {
+                    SRV_WRN("%s", "inactive slot write failed, dropping the incomplete entry\n");
+                    states.remove_if([&](const auto & e) { return e.file == running; });
+                }
+            }
+            size_t used = 0, files = 0;
+            for (const auto & e : states) {
+                if (e.file) {
+                    used += e.file->bytes;
+                    ++files;
+                }
+            }
+            while (files >= 256 || used > disk_limit - bytes) {
+                auto old = std::find_if(states.begin(), states.end(), [](const auto & e) { return bool(e.file); });
+                used -= old->file->bytes;
+                --files;
+                states.erase(old);
+            }
+            auto file = std::make_shared<server_slot_file>();
+            if (file->save(*hot, disk_dir)) {
+                hot->file = file;
+                writer = file;
+                SRV_TRC("queued inactive slot for disk, %zu bytes\n", bytes);
+                return;
+            }
+        } catch (const std::exception &) {
+            // Eviction remains valid if resources for the optional tier run out.
+        }
+        SRV_WRN("%s", "cannot save inactive slot to disk, evicting\n");
+    }
+#endif
+    SRV_WRN(" - evicting oldest RAM entry (size = %.3f MiB)\n", hot->size() / (1024.0 * 1024.0));
+    states.erase(hot);
+}
+
+
 
 //
 // server_prompt
@@ -65,7 +286,7 @@ size_t server_prompt_cache::size() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state.size();
+        if (!state.file) { res += state.size(); }
     }
 
     return res;
@@ -75,7 +296,7 @@ size_t server_prompt_cache::n_tokens() const {
     size_t res = 0;
 
     for (const auto & state : states) {
-        res += state.prompt.n_tokens();
+        if (!state.file) { res += state.prompt.n_tokens(); }
     }
 
     return res;
@@ -123,10 +344,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+            evict_oldest();
         }
     }
 
@@ -159,6 +377,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
+        /*.file =*/ nullptr,
     });
 
     return &states.back();
@@ -229,32 +448,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
-        {
-            const auto & data = it_best->data.main;
-
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
-
-                return false;
-            }
+        server_slot_view view;
+        if (!it_best->view(view)) {
+            SRV_WRN("%s", "inactive slot file unavailable, discarding entry\n");
+            states.erase(it_best);
+            return false;
         }
-
-        {
-            const auto & data = it_best->data.drft;
-
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
-                }
-            }
+        if (llama_state_seq_set_data_ext(ctx_tgt, view.main, view.main_size, id_slot, 0) != view.main_size) {
+            SRV_ERR("failed to restore state with size %zu\n", view.main_size);
+            return false;
+        }
+        if (view.draft_size && (!ctx_dft ||
+                llama_state_seq_set_data_ext(ctx_dft, view.draft, view.draft_size, id_slot, 0) != view.draft_size)) {
+            SRV_WRN("failed to restore draft state with size %zu\n", view.draft_size);
+            return false;
+        }
+        if (view.mapping) {
+            it_best->prompt.checkpoints = std::move(view.checkpoints);
+            SRV_TRC("restored inactive slot via mmap, %zu bytes of model state\n", view.main_size + view.draft_size);
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
@@ -277,9 +488,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+            evict_oldest();
         }
     }
 
@@ -291,10 +500,7 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
-
-            states.pop_front();
+            evict_oldest();
         }
     }
 
@@ -302,6 +508,10 @@ void server_prompt_cache::update() {
             states.size(), size() / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
 
     for (const auto & state : states) {
+        if (state.file) {
+            SRV_TRC("   - disk prompt with %d tokens\n", state.prompt.n_tokens());
+            continue;
+        }
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
                 (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
     }
