@@ -373,8 +373,9 @@ class GGUFReader:
             n_mx = n_f8 // 32 * 33
             pad_f8, pad_mx = -(-n_f8 // align) * align, -(-n_mx // align) * align
             off = int(offset_tensor[0])
-            if next_offs[off] is not None:
-                span = next_offs[off] - off
+            next_off = next_offs[off]
+            if next_off is not None:
+                span = next_off - off
                 fits_mx, fits_f8 = span == pad_mx, span == pad_f8
             else:
                 span = data_size - off
